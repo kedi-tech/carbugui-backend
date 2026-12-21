@@ -5,6 +5,7 @@ const { sendOtpCode } = require('../../../utils/sms');
 const { verifyRefreshToken, hashToken } = require('../../../utils/jwt');
 const { createSession } = require('../../../utils/session');
 const { sanitizeAccount } = require('../../../utils/sanitize');
+const { isReviewPhoneNumber, clearReviewPin } = require('../../../utils/testAccounts');
 
 const PIN_REGEX = /^\d{4,6}$/;
 const PIN_MAX_ATTEMPTS = 5;
@@ -18,6 +19,14 @@ exports.setPin = async (req, res) => {
 
   if (!pin || !PIN_REGEX.test(pin)) {
     return res.status(400).json({ success: false, message: 'Le code PIN doit contenir 4 à 6 chiffres.' });
+  }
+
+  // Compte App Review : succès apparent, mais aucun PIN n'est enregistré
+  // (sinon le testeur suivant serait bloqué sur l'écran PIN). Un PIN déjà
+  // présent est effacé au passage. Voir utils/testAccounts.js.
+  if (isReviewPhoneNumber(req.account.phoneNumber)) {
+    await clearReviewPin(prisma);
+    return res.status(200).json({ success: true, message: 'Code PIN enregistré.', data: { hasPin: false } });
   }
 
   const account = await prisma.account.update({
@@ -34,11 +43,18 @@ exports.setPin = async (req, res) => {
 
 // POST /app/auth/pin/login — remplace l'OTP par SMS tant que la session
 // (refreshToken) fournie est toujours valide : aucun SMS n'est envoyé ici.
+//
+// Deuxième mode, sur n'importe quel appareil : { phoneNumber, pin } — voir
+// pinLoginWithPhone ci-dessous.
 exports.pinLogin = async (req, res) => {
   const { refreshToken, pin } = req.body;
 
+  if (!refreshToken && req.body.phoneNumber !== undefined) {
+    return pinLoginWithPhone(req, res);
+  }
+
   if (!refreshToken || !pin) {
-    return res.status(400).json({ success: false, message: 'refreshToken et pin sont requis.' });
+    return res.status(400).json({ success: false, message: 'refreshToken et pin (ou phoneNumber et pin) sont requis.' });
   }
 
   let decoded;
@@ -111,6 +127,70 @@ exports.pinLogin = async (req, res) => {
   });
 };
 
+// Mode « numéro + PIN » : ouvre une session comme otp/verify, sans SMS.
+// Numéro inconnu et PIN faux répondent la même chose (401), pour ne pas
+// révéler quels numéros sont inscrits. Verrouillage par numéro : 5 PIN faux
+// → 15 minutes (champs pinAttempts / pinLockedUntil du compte) ; une limite
+// par IP s'ajoute dans la route (middleware/authRateLimits.js).
+const WRONG_CREDENTIALS = 'Numéro ou code PIN incorrect.';
+const LOCKED_MESSAGE = 'Trop de tentatives. Réessayez dans 15 minutes ou réinitialisez votre code PIN.';
+
+const pinLoginWithPhone = async (req, res) => {
+  const { pin } = req.body;
+  const phoneNumber = normalizeGuineaPhone(req.body.phoneNumber);
+
+  if (!phoneNumber || !pin) {
+    return res.status(400).json({ success: false, message: 'phoneNumber (9 chiffres, débutant par 6 ou 7) et pin sont requis.' });
+  }
+
+  const account = await prisma.account.findUnique({ where: { phoneNumber } });
+
+  if (!account || account.role !== 'DRIVER' || account.status === 'DELETED') {
+    // Même coût qu'une vraie comparaison : le temps de réponse ne trahit pas
+    // l'existence du numéro.
+    await bcrypt.compare(String(pin), '$2a$10$CwTycUXWue0Thq9StjUM0uJ8DPLKXt1FYlwYpQW2G3cAwjKoh2WZu');
+    return res.status(401).json({ success: false, message: WRONG_CREDENTIALS });
+  }
+
+  if (account.status !== 'ACTIVE') {
+    return res.status(403).json({ success: false, message: 'Ce compte est suspendu.' });
+  }
+
+  if (!account.pinHash) {
+    return res.status(400).json({ success: false, message: 'Aucun code PIN configuré. Connectez-vous par SMS puis définissez-en un.' });
+  }
+
+  if (account.pinLockedUntil && account.pinLockedUntil > new Date()) {
+    return res.status(429).json({ success: false, message: LOCKED_MESSAGE });
+  }
+
+  if (!(await bcrypt.compare(String(pin), account.pinHash))) {
+    const attempts = account.pinAttempts + 1;
+    const lockedOut = attempts >= PIN_MAX_ATTEMPTS;
+
+    await prisma.account.update({
+      where: { id: account.id },
+      data: {
+        pinAttempts: lockedOut ? 0 : attempts,
+        pinLockedUntil: lockedOut ? new Date(Date.now() + PIN_LOCK_MINUTES * 60 * 1000) : null,
+      },
+    });
+
+    return lockedOut
+      ? res.status(429).json({ success: false, message: LOCKED_MESSAGE })
+      : res.status(401).json({ success: false, message: WRONG_CREDENTIALS });
+  }
+
+  const updated = await prisma.account.update({
+    where: { id: account.id },
+    data: { pinAttempts: 0, pinLockedUntil: null, lastSeenAt: new Date() },
+  });
+
+  const tokens = await createSession(updated, req);
+
+  return res.status(200).json({ success: true, account: sanitizeAccount(updated), ...tokens });
+};
+
 // POST /app/auth/pin/forgot — envoie un code de confirmation SMS pour
 // réinitialiser le PIN. Seul ce flux ré-consomme un SMS, volontairement rare.
 exports.forgotPin = async (req, res) => {
@@ -127,6 +207,12 @@ exports.forgotPin = async (req, res) => {
 
   if (!account) {
     return res.status(404).json({ success: false, message: 'Aucun compte trouvé pour ce numéro.' });
+  }
+
+  // Compte App Review : pas de PIN, donc ni code à créer ni SMS (pin/reset
+  // répond succès sans vérifier de code pour ce numéro).
+  if (isReviewPhoneNumber(normalizedPhone)) {
+    return res.status(200).json({ success: true, message: `Code envoyé au ${normalizedPhone}.` });
   }
 
   const code = generateOtpCode();
@@ -158,6 +244,13 @@ exports.resetPin = async (req, res) => {
 
   if (!pin || !PIN_REGEX.test(pin)) {
     return res.status(400).json({ success: false, message: 'Le code PIN doit contenir 4 à 6 chiffres.' });
+  }
+
+  // Compte App Review : succès sans rien vérifier ni enregistrer (pin/forgot
+  // n'a créé aucun code pour ce numéro). Un PIN déjà présent est effacé.
+  if (isReviewPhoneNumber(normalizedPhone)) {
+    await clearReviewPin(prisma);
+    return res.status(200).json({ success: true, message: 'Code PIN mis à jour avec succès.' });
   }
 
   const challenge = await prisma.otpChallenge.findFirst({

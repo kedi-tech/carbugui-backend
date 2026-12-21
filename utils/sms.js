@@ -1,7 +1,15 @@
 const fetch = require('node-fetch');
+const { isTestPhoneNumber } = require('./testAccounts');
 
 // Envoi générique d'un SMS via NimbaSMS
 const sendSMS = async ({ to, message }) => {
+  // Numéros de test (Driver_test, App Review) : rien n'est envoyé, le numéro
+  // peut appartenir à quelqu'un d'autre.
+  if (isTestPhoneNumber(to)) {
+    console.log('SMS non envoyé (numéro de test):', { to, message });
+    return { success: true, skipped: true };
+  }
+
   try {
     const headers = {
       Authorization: `Basic ${process.env.SMS_API_KEY}`,

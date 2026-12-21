@@ -13,6 +13,7 @@ const prisma = require('./utils/prisma');
 const { matchIntent } = require('./utils/chatBot');
 const { dispatchDueScheduledMessages } = require('./utils/adminMessaging');
 const { reconcilePendingPayments, notifyExpiredSubscriptions } = require('./utils/subscriptions');
+const { clearReviewPin } = require('./utils/testAccounts');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
 const openapiSpec = require('./docs/openapi');
 
@@ -21,6 +22,7 @@ const appAuthRoutes = require('./routes/app/auth/auth');
 const appStationRoutes = require('./routes/app/stations/station');
 const appChatRoutes = require('./routes/app/chat/chat');
 const appSubscriptionRoutes = require('./routes/app/subscriptions/subscriptions');
+const appCatalogRoutes = require('./routes/app/catalog/catalog');
 
 // Webhooks entrants (prestataires de paiement)
 const djomyWebhookRoutes = require('./routes/webhooks/djomy');
@@ -43,6 +45,14 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const apiVersion = process.env.API_VERSION || 'v1';
 const apiPrefix = `/api/${apiVersion}`;
+
+// Derrière un reverse proxy (nginx, Traefik…), TRUST_PROXY=1 fait lire la
+// vraie IP du client dans X-Forwarded-For. Sans ça, toutes les limites par IP
+// (globale, OTP, PIN) voient l'IP du proxy et bloquent tout le monde ensemble.
+if (process.env.TRUST_PROXY) {
+  const value = process.env.TRUST_PROXY;
+  app.set('trust proxy', /^\d+$/.test(value) ? Number(value) : value === 'true' ? true : value);
+}
 
 app.use(cors());
 
@@ -193,6 +203,7 @@ app.use(`${apiPrefix}/app/auth`, appAuthRoutes);
 app.use(`${apiPrefix}/app/stations`, appStationRoutes);
 app.use(`${apiPrefix}/app/chat`, appChatRoutes);
 app.use(`${apiPrefix}/app/subscriptions`, appSubscriptionRoutes);
+app.use(`${apiPrefix}/app/catalog`, appCatalogRoutes);
 
 app.use(`${apiPrefix}/station/auth`, stationAuthRoutes);
 app.use(`${apiPrefix}/station/dashboard`, stationDashboardRoutes);
@@ -213,6 +224,12 @@ server.listen(PORT, () => {
   console.log(`⛽ CARBUGUI API Server running on port ${PORT}`);
   console.log(`🌍 Environment: ${process.env.NODE_ENV}`);
   console.log(`📡 API Version: ${apiVersion}`);
+
+  // Le compte App Review ne doit jamais avoir de PIN (utils/testAccounts.js) :
+  // efface celui qu'un testeur aurait posé avant cette règle.
+  clearReviewPin(prisma)
+    .then((count) => count && console.log('🧪 PIN du compte App Review effacé.'))
+    .catch((error) => console.error('clearReviewPin error:', error));
 });
 
 // Dispatches due AdminMessage rows (immediate sends interrupted mid-request,

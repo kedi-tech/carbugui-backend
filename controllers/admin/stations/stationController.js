@@ -4,11 +4,12 @@ const prisma = require('../../../utils/prisma');
 const { generateRandomString, generatePassword, normalizeGuineaPhone } = require('../../../utils/functions');
 const { claimPhoneNumber, nextLoginCode, nextMembershipRole } = require('../../../utils/stationAccess');
 const { importStationsFromOSM } = require('../../../utils/stationImportService');
+const { GAS_SIZES_INCLUDE } = require('../../../utils/gasSizes');
 
 // GET /admin/stations
 exports.getStations = async (req, res) => {
   const stations = await prisma.station.findMany({
-    include: { brand: true, area: true, products: true, memberships: true },
+    include: { brand: true, area: true, products: true, ...GAS_SIZES_INCLUDE, memberships: true },
     orderBy: { createdAt: 'desc' },
   });
 
@@ -19,7 +20,7 @@ exports.getStations = async (req, res) => {
 exports.getStationById = async (req, res) => {
   const station = await prisma.station.findUnique({
     where: { id: req.params.id },
-    include: { brand: true, area: true, products: true, memberships: { include: { account: true } } },
+    include: { brand: true, area: true, products: true, ...GAS_SIZES_INCLUDE, memberships: { include: { account: true } } },
   });
 
   if (!station) {

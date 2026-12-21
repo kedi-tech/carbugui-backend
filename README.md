@@ -14,7 +14,9 @@ et un back-office admin.
   d'une info erronée, chat d'assistance (bot + escalade vers un agent).
 - **Stations** : auto-inscription (compte en attente de validation) ou
   connexion par code + mot de passe, mise à jour de la disponibilité/prix
-  par produit (ESSENCE, GASOIL, GAZ, LUBRIFIANT), ouverture/fermeture,
+  par produit (ESSENCE, GASOIL, GAZ, LUBRIFIANT) et, pour le gaz, par poids
+  de bouteille (6 kg, 12,5 kg… — table `station_gas_sizes`, la ligne GAZ
+  étant alors calculée, cf. `utils/gasSizes.js`), ouverture/fermeture,
   historique d'activité.
 - **Admin** : gestion des comptes (validation des inscriptions station,
   création d'administrateurs), des accès station (plusieurs agents nommés
@@ -110,6 +112,32 @@ pour le web comme pour Android.
   offrir un pass actif.
 
 Détails : `docs/CHANGELOG-2026-10-14.md`.
+
+## 🧪 Comptes de test
+
+| Compte | Connexion | Variables `.env` |
+|---|---|---|
+| **Driver_test** (chauffeur) | numéro + code OTP **fixe**, sans SMS | `DRIVER_TEST_PHONE`, `DRIVER_TEST_OTP_CODE` |
+| **Station_test** (agent station) | code de connexion + mot de passe | `STATION_TEST_LOGIN_CODE`, `STATION_TEST_PASSWORD` |
+
+```bash
+npm run test-accounts   # crée ou remet d'aplomb les deux comptes (rejouable)
+```
+
+- Driver_test reçoit un pass offert d'un an (renouvelé par le script s'il a
+  expiré). Le serveur ne lui envoie **aucun SMS** : ni OTP, ni paiement, ni
+  expiration (`utils/testAccounts.js`, même mécanisme que le compte App
+  Review).
+- Station_test est OWNER d'une station « Station_test » **non publiée**,
+  invisible des vrais chauffeurs.
+- Le compte App Review (`REVIEW_PHONE_NUMBER`) n'a jamais de code PIN :
+  `phone/status` répond `hasPin: false`, `pin/set` et `pin/reset` ne
+  l'enregistrent pas, et un PIN resté en base est effacé au démarrage. Les
+  testeurs se succèdent sur ce compte : un PIN posé par l'un bloquerait le
+  suivant.
+- Le code OTP fixe ne fonctionne que si `DRIVER_TEST_PHONE` et
+  `DRIVER_TEST_OTP_CODE` sont aussi définis dans le `.env` **du serveur qui
+  répond** (production comprise).
 
 ## 📥 Import des sites Total (Book1.xlsx)
 

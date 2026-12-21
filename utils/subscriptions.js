@@ -207,6 +207,23 @@ const applyVerifiedDjomyPayment = async (payment, djomyPayment) => {
       return { outcome: 'amount_mismatch' };
     }
 
+    // Le chauffeur a supprimé son compte pendant que le lien était ouvert :
+    // l'argent est bien reçu (trace conservée), mais il n'y a plus personne
+    // à qui accorder le pass.
+    if (!payment.accountId) {
+      await prisma.payment.updateMany({
+        where: { id: payment.id, status: { not: 'SUCCEEDED' } },
+        data: {
+          ...paymentFieldsFromDjomy(djomyPayment),
+          payerIdentifier: null,
+          status: 'SUCCEEDED',
+          paidAt: new Date(),
+          failureReason: 'Compte supprimé avant la confirmation : aucun pass accordé.',
+        },
+      });
+      return { outcome: 'account_deleted' };
+    }
+
     const subscription = await grantSubscription(payment.id, djomyPayment);
 
     // Seul l'appel qui a réellement accordé la période envoie le SMS : un

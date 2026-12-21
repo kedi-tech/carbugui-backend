@@ -1,13 +1,25 @@
 const prisma = require('../../../utils/prisma');
 const { distanceMeters, boundingBox } = require('../../../utils/geo');
 const { PRODUCTS, isValidProduct } = require('../../../utils/products');
+const { GAS_SIZES_INCLUDE, MAX_WEIGHT_KG, MIN_WEIGHT_KG, parseWeightKg } = require('../../../utils/gasSizes');
 
-// GET /app/stations/nearby?latitude&longitude&radius&product
+// GET /app/stations/nearby?latitude&longitude&radius&product&gasSize
+// gasSize (ex. 12.5) : seulement les stations qui ont ce poids de bouteille
+// de gaz DISPONIBLE (implique product=GAZ).
 exports.getNearbyStations = async (req, res) => {
   const latitude = Number(req.query.latitude);
   const longitude = Number(req.query.longitude);
   const radiusKm = Number(req.query.radius) || 5;
-  const { product } = req.query;
+  const gasSize = req.query.gasSize !== undefined ? parseWeightKg(req.query.gasSize) : null;
+  const product = req.query.gasSize !== undefined ? 'GAZ' : req.query.product;
+
+  if (req.query.gasSize !== undefined && gasSize === null) {
+    return res.status(400).json({ success: false, message: `gasSize invalide : poids en kg entre ${MIN_WEIGHT_KG} et ${MAX_WEIGHT_KG} (ex. 12.5).` });
+  }
+
+  if (req.query.gasSize !== undefined && req.query.product && req.query.product !== 'GAZ') {
+    return res.status(400).json({ success: false, message: 'gasSize ne se combine qu\'avec product=GAZ.' });
+  }
 
   if (Number.isNaN(latitude) || Number.isNaN(longitude)) {
     return res.status(400).json({ success: false, message: 'latitude et longitude sont requis.' });
@@ -25,8 +37,9 @@ exports.getNearbyStations = async (req, res) => {
       latitude: { gte: box.minLat, lte: box.maxLat },
       longitude: { gte: box.minLon, lte: box.maxLon },
       ...(product && { products: { some: { product } } }),
+      ...(gasSize !== null && { gasSizes: { some: { weightKg: gasSize, availability: 'AVAILABLE' } } }),
     },
-    include: { brand: true, area: true, products: true },
+    include: { brand: true, area: true, products: true, ...GAS_SIZES_INCLUDE },
   });
 
   const results = stations
@@ -46,7 +59,9 @@ exports.getNearbyStations = async (req, res) => {
         longitude,
         radiusKm,
         resultCount: results.length,
-        availableCount: results.filter((s) => s.products.some((p) => p.availability === 'AVAILABLE' && (!product || p.product === product))).length,
+        availableCount: gasSize !== null
+          ? results.length
+          : results.filter((s) => s.products.some((p) => p.availability === 'AVAILABLE' && (!product || p.product === product))).length,
       },
     }).catch((error) => console.error('SearchEvent tracking failed:', error.message));
   }
@@ -62,6 +77,7 @@ exports.getStationById = async (req, res) => {
       brand: true,
       area: true,
       products: true,
+      ...GAS_SIZES_INCLUDE,
       activities: { orderBy: { createdAt: 'desc' }, take: 20 },
     },
   });
@@ -77,7 +93,7 @@ exports.getStationById = async (req, res) => {
 exports.getStations = async (req, res) => {
   const stations = await prisma.station.findMany({
     where: { isPublished: true },
-    include: { brand: true, area: true, products: true },
+    include: { brand: true, area: true, products: true, ...GAS_SIZES_INCLUDE },
     orderBy: { name: 'asc' },
   });
 

@@ -8,6 +8,7 @@
     "dev": "node server.js",
     "seed": "node prisma/seed.js",
     "import:book1": "node scripts/import-book1-sites.js",
+    "test-accounts": "node scripts/create-test-accounts.js",
     "docs:export": "node scripts/export-openapi.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev"

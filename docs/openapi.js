@@ -77,6 +77,40 @@ const schemas = {
       updatedById: { type: 'string', nullable: true },
     },
   },
+  StationGasSize: {
+    type: 'object',
+    description: 'Un poids de bouteille de gaz vendu par la station.',
+    properties: {
+      id: { type: 'string' },
+      stationId: { type: 'string' },
+      weightKg: { type: 'number', example: 12.5, description: 'Poids en kg (1 à 100, au centième).' },
+      availability: { type: 'string', enum: ['AVAILABLE', 'EMPTY'] },
+      priceGnf: { type: 'integer', nullable: true, example: 95000, description: "Prix d'une bouteille (recharge)." },
+      updatedAt: { type: 'string', format: 'date-time' },
+      updatedById: { type: 'string', nullable: true },
+    },
+  },
+  GasSizeInput: {
+    type: 'object',
+    required: ['weightKg'],
+    properties: {
+      weightKg: { oneOf: [{ type: 'number' }, { type: 'string' }], example: 12.5, description: 'Nombre ou texte : 12.5, "12,5", "12,5 kg".' },
+      availability: { type: 'string', enum: ['AVAILABLE', 'EMPTY'], default: 'AVAILABLE' },
+      priceGnf: { type: 'integer', nullable: true, example: 95000 },
+    },
+  },
+  GasSizesState: {
+    type: 'object',
+    properties: {
+      sizes: { type: 'array', items: { $ref: '#/components/schemas/StationGasSize' }, description: 'Triés par poids croissant.' },
+      gas: {
+        allOf: [{ $ref: '#/components/schemas/StationProduct' }],
+        nullable: true,
+        description: 'Ligne GAZ calculée : AVAILABLE si au moins un poids est dispo ; priceGnf = bouteille la moins chère (« à partir de »). null si aucun poids.',
+      },
+      standardSizesKg: { type: 'array', items: { type: 'number' }, example: [6, 12.5, 35, 50] },
+    },
+  },
   StationActivity: {
     type: 'object',
     properties: {
@@ -135,6 +169,11 @@ const schemas = {
       brand: { $ref: '#/components/schemas/Brand', nullable: true },
       area: { $ref: '#/components/schemas/Area', nullable: true },
       products: { type: 'array', items: { $ref: '#/components/schemas/StationProduct' } },
+      gasSizes: {
+        type: 'array',
+        items: { $ref: '#/components/schemas/StationGasSize' },
+        description: "Poids de bouteilles de gaz vendus, triés par poids. Vide si la station n'a pas détaillé ses poids (seule la ligne GAZ de products compte alors).",
+      },
       activities: { type: 'array', items: { $ref: '#/components/schemas/StationActivity' } },
     },
   },
@@ -472,11 +511,40 @@ const bearer = [{ bearerAuth: [] }];
 
 const paths = {
   // ===== App — Auth chauffeur =====================================
+  '/app/auth/phone/status': {
+    post: {
+      tags: ['App · Auth'],
+      summary: 'Ce numéro a-t-il un compte ? (connexion ou inscription)',
+      description:
+        "exists : un compte DRIVER non supprimé existe pour ce numéro. hasPin : ce compte a un code PIN (proposer l'écran PIN au lieu du SMS). " +
+        "Aucun SMS. Limité à 10 appels par minute et par IP, et 20 par heure et par numéro (429 ensuite). " +
+        "Compte App Review (REVIEW_PHONE_NUMBER) : hasPin vaut toujours false, la connexion se fait avec REVIEW_OTP_CODE.",
+      security: [],
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: { type: 'object', required: ['phoneNumber'], properties: { phoneNumber: { type: 'string', example: '+224622334455' } } },
+          },
+        },
+      },
+      responses: {
+        200: ok({ type: 'object', properties: { exists: { type: 'boolean' }, hasPin: { type: 'boolean' } } }),
+        400: responses.BadRequest,
+        429: responses.TooManyRequests,
+      },
+    },
+  },
   '/app/auth/otp/request': {
     post: {
       tags: ['App · Auth'],
       summary: 'Demander un code OTP par SMS',
-      description: "Crée un défi OTP et envoie un code à 6 chiffres par SMS. Valide 10 minutes.",
+      description:
+        "Crée un défi OTP et envoie un code à 6 chiffres par SMS. Valide 10 minutes. " +
+        "purpose SIGN_UP (« Créer un compte ») : 409 sans SMS si le numéro a déjà un compte. " +
+        "purpose SIGN_IN (« Se connecter », défaut) : sur un numéro sans compte, le compte est encore créé à la vérification " +
+        "pour les anciennes versions de l'app ; quand le serveur tourne avec OTP_STRICT_SIGN_IN=true, la réponse est 404 sans SMS. " +
+        "Les numéros de test (Driver_test, App Review) reçoivent toujours le même code, sans SMS.",
       requestBody: {
         required: true,
         content: {
@@ -486,7 +554,7 @@ const paths = {
               required: ['phoneNumber'],
               properties: {
                 phoneNumber: { type: 'string', example: '+224622334455', description: 'Format E.164 Guinée.' },
-                purpose: { type: 'string', enum: ['SIGN_IN', 'PHONE_CHANGE'], default: 'SIGN_IN' },
+                purpose: { type: 'string', enum: ['SIGN_IN', 'SIGN_UP', 'PHONE_CHANGE'], default: 'SIGN_IN' },
               },
             },
           },
@@ -495,6 +563,8 @@ const paths = {
       responses: {
         200: { description: 'Code envoyé.', content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
         400: responses.BadRequest,
+        404: { description: "SIGN_IN sur un numéro sans compte, seulement avec OTP_STRICT_SIGN_IN=true : « Aucun compte n'est associé à ce numéro. »", content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
+        409: { description: "SIGN_UP sur un numéro qui a déjà un compte : « Ce numéro a déjà un compte. Connectez-vous. »", content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
       },
     },
   },
@@ -503,6 +573,9 @@ const paths = {
       tags: ['App · Auth'],
       summary: 'Vérifier le code OTP et se connecter',
       description:
+        "Compte de test App Review (REVIEW_PHONE_NUMBER) : REVIEW_OTP_CODE est accepté à tout moment, sans demande de code " +
+        "préalable et sans expiration, y compris depuis plusieurs appareils en même temps. " +
+        "Limite : 20 codes faux par numéro toutes les 15 minutes (429 ensuite) ; les connexions réussies ne comptent pas. " +
         "Crée le compte DRIVER au premier appel, puis ouvre une session. Si le compte est créé avec " +
         "`platform: 'IOS'`, le serveur envoie au chauffeur un SMS « Activez votre pass CARBUGUI : <domaine>/pass » " +
         "(l'app iPhone ne vend rien, le pass s'achète sur cette page web). L'app iOS doit donc bien envoyer `platform`.",
@@ -569,6 +642,21 @@ const paths = {
     },
   },
   '/app/auth/me': {
+    delete: {
+      tags: ['App · Auth'],
+      summary: 'Supprimer mon compte (chauffeur)',
+      description:
+        "Suppression immédiate et définitive (exigence Apple 5.1.1(v)). Supprimés : compte, numéro, nom, sessions, code PIN, jetons push, " +
+        "historique de recherches, messages au support, pass (un pass actif est perdu). Conservés : les paiements (montant, date, références), " +
+        "détachés du compte et sans le numéro du payeur, et les signalements, sans lien avec la personne. Tous les tokens du compte " +
+        "sont refusés dès l'appel suivant (401). Le numéro peut ensuite servir à une nouvelle inscription.",
+      security: bearer,
+      responses: {
+        200: { description: '{ success: true, message }' },
+        401: responses.Unauthorized,
+        403: { description: "Compte STATION ou ADMIN.", content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
+      },
+    },
     get: {
       tags: ['App · Auth'],
       summary: 'Mon profil chauffeur',
@@ -630,7 +718,8 @@ const paths = {
     post: {
       tags: ['App · Auth'],
       summary: 'Définir (ou changer) mon code PIN',
-      description: "Protégé par l'accessToken déjà obtenu via OTP ou /pin/login — pas besoin de ressaisir l'ancien PIN.",
+      description: "Protégé par l'accessToken déjà obtenu via OTP ou /pin/login — pas besoin de ressaisir l'ancien PIN. " +
+        "Compte App Review (REVIEW_PHONE_NUMBER) : répond 200 avec hasPin: false sans rien enregistrer.",
       security: bearer,
       requestBody: {
         required: true,
@@ -646,19 +735,37 @@ const paths = {
   '/app/auth/pin/login': {
     post: {
       tags: ['App · Auth'],
-      summary: 'Se reconnecter avec le code PIN (sans SMS)',
+      summary: 'Se connecter avec le code PIN (sans SMS)',
       description:
-        "Alternative à /otp/verify quand la session est encore valide : vérifie le refreshToken (comme /app/auth/refresh) " +
-        "puis le PIN. Verrouillé 15 minutes après 5 codes erronés (utiliser /pin/forgot pour en sortir). " +
-        'Fait tourner la session comme /app/auth/refresh — mémoriser les nouveaux tokens retournés.',
+        "Deux modes. (1) { refreshToken, pin } : sur l'appareil qui a déjà une session ; fait tourner la session comme /app/auth/refresh. " +
+        "(2) { phoneNumber, pin, deviceId?, deviceName?, platform? } : sur n'importe quel appareil ; ouvre une nouvelle session comme /otp/verify. " +
+        "Numéro inconnu et PIN faux répondent le même 401 « Numéro ou code PIN incorrect. ». Verrouillage par numéro : 5 PIN faux → 15 minutes (429), " +
+        "/pin/forgot pour en sortir. En plus, 30 essais par IP toutes les 15 minutes.",
       requestBody: {
         required: true,
         content: {
           'application/json': {
             schema: {
-              type: 'object',
-              required: ['refreshToken', 'pin'],
-              properties: { refreshToken: { type: 'string' }, pin: { type: 'string', example: '1234' } },
+              oneOf: [
+                {
+                  type: 'object',
+                  title: 'Session existante',
+                  required: ['refreshToken', 'pin'],
+                  properties: { refreshToken: { type: 'string' }, pin: { type: 'string', example: '1234' } },
+                },
+                {
+                  type: 'object',
+                  title: 'Numéro + PIN',
+                  required: ['phoneNumber', 'pin'],
+                  properties: {
+                    phoneNumber: { type: 'string', example: '+224622334455' },
+                    pin: { type: 'string', example: '1234' },
+                    deviceId: { type: 'string' },
+                    deviceName: { type: 'string' },
+                    platform: { type: 'string', enum: ['IOS', 'ANDROID', 'WEB'] },
+                  },
+                },
+              ],
             },
           },
         },
@@ -677,9 +784,10 @@ const paths = {
             },
           },
         },
-        400: { description: "Aucun code PIN configuré pour ce compte — se reconnecter par SMS puis en définir un." },
-        401: responses.Unauthorized,
-        429: responses.TooManyRequests,
+        400: { description: "Aucun code PIN configuré pour ce compte (ou champs manquants) — se connecter par SMS puis en définir un." },
+        401: { description: "Session expirée (mode 1), ou numéro inconnu / PIN faux (mode 2, même message).", content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
+        403: { description: "Compte suspendu (mode 2).", content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
+        429: { description: "Verrouillage après 5 PIN faux (15 min), ou limite par IP.", content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
       },
     },
   },
@@ -687,7 +795,8 @@ const paths = {
     post: {
       tags: ['App · Auth'],
       summary: 'Demander un code de réinitialisation du PIN par SMS',
-      description: "Seul endpoint du flux PIN qui envoie un SMS — volontairement rare (oubli du code seulement).",
+      description: "Seul endpoint du flux PIN qui envoie un SMS — volontairement rare (oubli du code seulement). " +
+        "Compte App Review (REVIEW_PHONE_NUMBER) : 200 sans créer de code ni envoyer de SMS.",
       requestBody: {
         required: true,
         content: {
@@ -703,6 +812,7 @@ const paths = {
     post: {
       tags: ['App · Auth'],
       summary: 'Poser un nouveau PIN avec le code SMS reçu',
+      description: "Compte App Review (REVIEW_PHONE_NUMBER) : répond 200 sans vérifier le code ni enregistrer de PIN.",
       requestBody: {
         required: true,
         content: {
@@ -744,6 +854,12 @@ const paths = {
         { name: 'longitude', in: 'query', required: true, schema: { type: 'number' } },
         { name: 'radius', in: 'query', schema: { type: 'number', default: 5 }, description: 'Rayon en km.' },
         { name: 'product', in: 'query', schema: { type: 'string', enum: PRODUCT_ENUM } },
+        {
+          name: 'gasSize',
+          in: 'query',
+          schema: { type: 'string', example: '12.5' },
+          description: 'Seulement les stations où ce poids de bouteille de gaz est DISPONIBLE (implique product=GAZ ; 400 avec un autre product).',
+        },
       ],
       responses: {
         200: okList({ $ref: '#/components/schemas/Station' }),
@@ -798,6 +914,33 @@ const paths = {
   },
 
   // ===== App — Abonnements ==========================================
+  '/app/catalog/products': {
+    get: {
+      tags: ['App · Stations'],
+      summary: 'Produits suivis et poids de gaz standards (public)',
+      security: [],
+      responses: {
+        200: ok({
+          type: 'object',
+          properties: {
+            products: {
+              type: 'array',
+              items: { type: 'object', properties: { code: { type: 'string', enum: PRODUCT_ENUM }, label: { type: 'string', example: 'Gaz' } } },
+            },
+            gas: {
+              type: 'object',
+              properties: {
+                standardSizesKg: { type: 'array', items: { type: 'number' }, example: [6, 12.5, 35, 50] },
+                minWeightKg: { type: 'number', example: 1 },
+                maxWeightKg: { type: 'number', example: 100 },
+                maxSizesPerStation: { type: 'integer', example: 10 },
+              },
+            },
+          },
+        }),
+      },
+    },
+  },
   '/app/subscriptions/plans': {
     get: {
       tags: ['App · Abonnements'],
@@ -1164,7 +1307,10 @@ const paths = {
     put: {
       tags: ['Station · Dashboard'],
       summary: "Mettre à jour la disponibilité / le prix d'un produit",
-      description: 'Ajoute automatiquement une (ou deux) entrées StationActivity.',
+      description:
+        'Ajoute automatiquement une (ou deux) entrées StationActivity. ' +
+        'GAZ sur une station qui a déclaré ses poids (…/gas-sizes) : availability s\'applique à tous les poids déclarés, ' +
+        'et priceGnf est refusé (400) car le prix se donne par poids.',
       security: bearer,
       parameters: [
         { name: 'stationId', in: 'path', required: true, schema: { type: 'string' } },
@@ -1181,6 +1327,67 @@ const paths = {
         },
       },
       responses: { 200: ok({ $ref: '#/components/schemas/StationProduct' }), 400: responses.BadRequest, 403: responses.Forbidden },
+    },
+  },
+  '/station/dashboard/{stationId}/gas-sizes': {
+    get: {
+      tags: ['Station · Dashboard'],
+      summary: 'Poids de bouteilles de gaz déclarés par la station',
+      security: bearer,
+      parameters: [{ name: 'stationId', in: 'path', required: true, schema: { type: 'string' } }],
+      responses: { 200: ok({ $ref: '#/components/schemas/GasSizesState' }), 403: responses.Forbidden },
+    },
+    put: {
+      tags: ['Station · Dashboard'],
+      summary: 'Déclarer la liste complète des poids vendus',
+      description:
+        "Remplace toute la liste : un poids absent est retiré. Liste vide = ne vend plus de gaz en bouteille (la ligne GAZ disparaît). " +
+        "10 poids au maximum, 1 à 100 kg, sans doublon. La ligne GAZ de products est recalculée et le fil d'activité alimenté " +
+        "(« Gaz 12,5 kg — Marqué disponible »…). Compte ACTIVE requis.",
+      security: bearer,
+      parameters: [{ name: 'stationId', in: 'path', required: true, schema: { type: 'string' } }],
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: { type: 'object', required: ['sizes'], properties: { sizes: { type: 'array', items: { $ref: '#/components/schemas/GasSizeInput' } } } },
+            example: { sizes: [{ weightKg: 6, availability: 'AVAILABLE', priceGnf: 45000 }, { weightKg: 12.5, availability: 'EMPTY', priceGnf: 95000 }] },
+          },
+        },
+      },
+      responses: { 200: ok({ $ref: '#/components/schemas/GasSizesState' }), 400: responses.BadRequest, 403: responses.Forbidden },
+    },
+  },
+  '/station/dashboard/{stationId}/gas-sizes/{weightKg}': {
+    put: {
+      tags: ['Station · Dashboard'],
+      summary: 'Ajouter un poids ou en changer la disponibilité / le prix',
+      description: "Geste du quotidien (« plus de 12,5 kg ») : seuls les champs envoyés changent. Poids inconnu → ajouté (201, AVAILABLE par défaut).",
+      security: bearer,
+      parameters: [{ name: 'stationId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'weightKg', in: 'path', required: true, schema: { type: 'string', example: '12.5' }, description: 'Poids en kg : 12.5, 12,5 ou 12.5kg.' }],
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: { availability: { type: 'string', enum: ['AVAILABLE', 'EMPTY'] }, priceGnf: { type: 'integer', nullable: true } },
+            },
+          },
+        },
+      },
+      responses: {
+        200: ok({ $ref: '#/components/schemas/GasSizesState' }, 'Poids mis à jour.'),
+        201: ok({ $ref: '#/components/schemas/GasSizesState' }, 'Poids ajouté.'),
+        400: responses.BadRequest,
+        403: responses.Forbidden,
+      },
+    },
+    delete: {
+      tags: ['Station · Dashboard'],
+      summary: 'Ne plus vendre ce poids',
+      security: bearer,
+      parameters: [{ name: 'stationId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'weightKg', in: 'path', required: true, schema: { type: 'string', example: '12.5' }, description: 'Poids en kg : 12.5, 12,5 ou 12.5kg.' }],
+      responses: { 200: ok({ $ref: '#/components/schemas/GasSizesState' }), 403: responses.Forbidden, 404: responses.NotFound },
     },
   },
   '/station/dashboard/{stationId}/activities': {

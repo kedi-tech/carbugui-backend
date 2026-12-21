@@ -75,6 +75,8 @@ enum ActivityTone {
 
 enum OtpPurpose {
   SIGN_IN
+  /// Explicit account creation: refused (409) when the number already has an account.
+  SIGN_UP
   PHONE_CHANGE
   PIN_RESET
 }
@@ -346,6 +348,7 @@ model Station {
   updatedAt DateTime @updatedAt
 
   products    StationProduct[]
+  gasSizes    StationGasSize[]
   activities  StationActivity[]
   memberships StationMembership[]
   reports     StationReport[]
@@ -392,6 +395,32 @@ model StationProduct {
   @@unique([stationId, product])
   @@index([product, availability])
   @@map("station_products")
+}
+
+/// Gas bottle sizes a station sells (6 kg, 12.5 kg…), each with its own
+/// availability and bottle price. Managed by the station through
+/// /station/dashboard/:stationId/gas-sizes. Once a station declares sizes,
+/// its GAZ StationProduct row becomes a derived summary (AVAILABLE when at
+/// least one size is, priceGnf = cheapest available bottle) so the
+/// product-level search and older clients keep working — see utils/gasSizes.js.
+model StationGasSize {
+  id           String       @id @default(cuid())
+  stationId    String
+  /// Bottle weight in kg, rounded to 0.01 (12.5, 2.75…). Exact doubles, so
+  /// the unique key below is safe.
+  weightKg     Float
+  availability Availability @default(AVAILABLE)
+  /// Price of one bottle (refill), optional.
+  priceGnf     Int?
+
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+
+  @@unique([stationId, weightKg])
+  @@index([weightKg, availability])
+  @@map("station_gas_sizes")
 }
 
 /// Append-only feed behind the dashboard's activity list, and the audit trail
@@ -621,7 +650,9 @@ model Subscription {
 /// the payment is confirmed through GET /v1/payments/{id}/status.
 model Payment {
   id        String        @id @default(cuid())
-  accountId String
+  /// Null once the driver deleted their account (DELETE /app/auth/me): the
+  /// payment trail is kept for legal reasons, detached from any person.
+  accountId String?
   planId    String
   amountGnf Int
   status    PaymentStatus @default(PENDING)
@@ -647,7 +678,7 @@ model Payment {
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
 
-  account      Account       @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  account      Account?      @relation(fields: [accountId], references: [id], onDelete: SetNull)
   plan         Plan          @relation(fields: [planId], references: [id], onDelete: Restrict)
   subscription Subscription?
 
